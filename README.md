@@ -37,6 +37,20 @@ Host 按索引中的精确版本创建 v3 lockfile，校验其中的 HTTPS tarba
 
 带窗口的插件可在 `kem.client` 中声明 `entry` 和 `label`。`entry` 指向包内的 UTF-8 `.html` 或 `.htm` 文件，体积上限为 2 MiB。把它加入 npm `files`。页面的 JS 和 CSS 都内联，并通过父 iframe 握手传入的 `MessagePort` 提供托盘菜单和桌面歌词。播放器以 `blob:` URL 播放用户选择的文件，宿主 CSP 需允许 `media-src blob:`。
 
+## 发布预构建 tgz
+
+带原生 ESM 客户端分块的插件可以直接提交 `pnpm pack` 的产物，不必在仓库里保留源码副本。把归档命名为 `<npm 包名>-<版本>.tgz` 放进 `tarballs/`，构建会读取包内 `package.json` 与 `kem` 清单、校验 Host 入口和客户端入口、计算 `integrity`/`shasum`，再生成 `registry/` 与 `index.json`。Host 安装时下载同一份 tgz 并解包，与本地导入使用相同格式。
+
+```sh
+npm pack --pack-destination tarballs
+MARKET_BASE_URL=https://example.github.io/kem-plugins/ npm run build
+npm test
+```
+
+发布归档必须移除 `private` 与 `devDependencies`，且不得包含 `dependencies`、`peerDependencies` 等运行时依赖字段。已发布的版本号不可修改，升级时提交新版本文件。源码构建路径 `plugins/<id>/<version>/` 仍然可用，两条路径可以并存；同一插件同一版本不能重复。
+
+`kem.client` 使用原生 ESM 契约时，`root` 指向客户端目录，`entry` 是相对 `root` 的 `.js`/`.mjs` 文件；旧式单文件 HTML `entry` 继续支持。
+
 ## 验收本地播放器
 
 **本地播放器**（`local-player`，`kem-local-player@1.1.0`，作者 `kino`）需要支持市场插件窗口的 KEM 桌面版。将构建产物通过 HTTPS 提供给 KEM，在 **运行时 → 发现** 添加市场索引后安装并启用。打开侧栏 **本地播放器**，选择含音频文件及同目录、同名 `.lrc` 的文件夹。首曲会选中，点击播放后才开始。新版 KEM 的窗口底部会显示当前曲目、播放/暂停、下一首、桌面歌词开关和音量。旧版 KEM 在播放器页面内显示这些控件。确认播放器音量、暂停和下一首可用，桌面歌词按时间切换，无歌词时显示文件名。切到其他 KEM 页面时，播放和托盘控制应继续。停用或卸载应停止播放，移除托盘项并清空桌面歌词。

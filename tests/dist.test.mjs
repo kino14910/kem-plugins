@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 
 const dist = new URL("../dist/", import.meta.url);
 const readJson = async (url) => JSON.parse(await readFile(url, "utf8"));
+const readMember = (archive, path) =>
+  execFileSync("tar", ["--force-local", "-xOf", archive, `package/${path}`], { encoding: "utf8" });
 
 test("catalog releases use exact, integrity-checked tarballs under their registry", async () => {
   const index = await readJson(new URL("index.json", dist));
@@ -35,8 +37,7 @@ test("catalog releases use exact, integrity-checked tarballs under their registr
   }
 });
 
-
-test("the local player npm archive contains the declared client and API v1 host", async () => {
+test("the local player npm archive contains the ESM client and API v1 host", async () => {
   const index = await readJson(new URL("index.json", dist));
   const player = index.items.find(({ id }) => id === "local-player");
   assert.equal(player?.title, "本地播放器");
@@ -45,20 +46,43 @@ test("the local player npm archive contains the declared client and API v1 host"
 
   const packument = await readJson(new URL(`registry/${player.name}`, dist));
   const latest = player.versions[0].version;
-  assert.equal(latest, "1.1.0");
+  assert.equal(latest, "1.2.0");
   const archive = fileURLToPath(new URL(`registry/-/tarballs/${player.name}-${latest}.tgz`, dist));
-  const readMember = (path) => execFileSync("tar", ["-xOf", archive, `package/${path}`], { encoding: "utf8" });
-  const manifest = JSON.parse(readMember("package.json"));
+  const members = execFileSync("tar", ["--force-local", "-tf", archive], { encoding: "utf8" });
+  assert.match(members, /package\/host\.mjs/);
+  assert.match(members, /package\/dist\/client\.js/);
+  assert.match(members, /package\/dist\/chunks\//);
+  const manifest = JSON.parse(readMember(archive, "package.json"));
   assert.equal(manifest.author, "kino");
   assert.equal(manifest.version, latest);
   assert.deepEqual(manifest.kem, packument.versions[latest].kem);
-  assert.deepEqual(manifest.kem.client, { entry: "./player.html", label: "本地播放器" });
-  const host = readMember(manifest.kem.host.slice(2));
-  const plugin = await import(`data:text/javascript,${encodeURIComponent(host)}`);
-  assert.equal(typeof plugin.default, "function");
-  plugin.default({});
-  const html = readMember(manifest.kem.client.entry.slice(2));
-  assert.match(html, /<title>本地播放器<\/title>/);
-  assert.match(html, /<script>\s*\(\(\) =>/);
-  assert.doesNotMatch(html, /<script\b[^>]*\bsrc\s*=|<link\b|@import\b/i);
+  assert.deepEqual(manifest.kem.client, {
+    root: "./dist",
+    entry: "./client.js",
+    label: "本地播放器",
+  });
+  const host = readMember(archive, manifest.kem.host.slice(2));
+  assert.match(host, /export\s*\{?\s*default/);
+  const client = readMember(archive, `dist/${manifest.kem.client.entry.slice(2)}`);
+  assert.match(client, /export\s*\{[^}]*\bdefault\b[^}]*\}/);
+});
+
+test("the local lyrics npm archive contains the ESM client and host", async () => {
+  const index = await readJson(new URL("index.json", dist));
+  const lyrics = index.items.find(({ id }) => id === "local-lyrics");
+  assert.equal(lyrics?.name, "kem-local-player-lyrics");
+  assert.equal(lyrics.versions[0].version, "0.1.0");
+  const packument = await readJson(new URL(`registry/${lyrics.name}`, dist));
+  const latest = lyrics.versions[0].version;
+  const archive = fileURLToPath(new URL(`registry/-/tarballs/${lyrics.name}-${latest}.tgz`, dist));
+  const members = execFileSync("tar", ["--force-local", "-tf", archive], { encoding: "utf8" });
+  assert.match(members, /package\/host\.mjs/);
+  assert.match(members, /package\/dist\/client\.js/);
+  const manifest = JSON.parse(readMember(archive, "package.json"));
+  assert.deepEqual(manifest.kem, packument.versions[latest].kem);
+  assert.deepEqual(manifest.kem.client, {
+    root: "./dist",
+    entry: "./client.js",
+    label: "歌词",
+  });
 });

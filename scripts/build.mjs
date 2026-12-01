@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import {
   copyFile,
   lstat,
@@ -11,7 +13,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = await realpath(fileURLToPath(new URL("..", import.meta.url)));
@@ -60,38 +62,67 @@ function validText(text, limit) {
   );
 }
 
+function validClientPath(value, extension) {
+  return (
+    typeof value === "string" &&
+    value.length <= 240 &&
+    value.startsWith("./") &&
+    extension.test(value) &&
+    value.slice(2).split("/").every((part) =>
+      part &&
+      !/[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)|[\\:<>"|?*%#\p{Cc}]/iu.test(part)
+    )
+  );
+}
+
 async function validateClient(directory, client) {
   // Keep the market's checks in sync with the Host's API v1 client manifest.
-  const { entry, label } = client ?? {};
+  const { root, entry, label, requires } = client ?? {};
   if (
     !client ||
     typeof client !== "object" ||
     Array.isArray(client) ||
-    typeof entry !== "string" ||
-    entry.length > 240 ||
-    !entry.startsWith("./") ||
-    !/\.html?$/i.test(entry) ||
+    !validClientPath(entry, /\.(?:html?|m?js)$/i) ||
     !validText(label, 80) ||
     /\p{Cf}/u.test(label)
   ) {
-    throw new Error(`${directory}: invalid kem.client (expected a relative HTML entry and label)`);
+    throw new Error(`${directory}: invalid kem.client (expected a relative HTML or ESM entry and label)`);
   }
-  const parts = entry.slice(2).split("/");
-  if (parts.some((part) =>
-    !part || /[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)|[\\:<>"|?*%#\p{Cc}]/iu.test(part)
-  )) {
-    throw new Error(`${directory}: invalid kem.client.entry path: ${entry}`);
+  if (
+    requires !== undefined &&
+    (!Array.isArray(requires) ||
+      requires.some((name) => typeof name !== "string" || !name || name.length > 64))
+  ) {
+    throw new Error(`${directory}: invalid kem.client.requires`);
   }
-  const path = join(directory, ...parts);
+  const esm = /\.m?js$/i.test(entry);
+  if (esm && !validClientPath(root, /\S/)) {
+    throw new Error(`${directory}: invalid kem.client.root`);
+  }
+  let rootPath;
+  if (esm) {
+    rootPath = join(directory, ...root.slice(2).split("/"));
+    const rootStat = await lstat(rootPath).catch((error) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+    });
+    if (!rootStat?.isDirectory()) {
+      throw new Error(`${directory}: invalid kem.client.root`);
+    }
+  }
+  const path = esm
+    ? join(rootPath, ...entry.slice(2).split("/"))
+    : join(directory, ...entry.slice(2).split("/"));
   const stat = await lstat(path).catch((error) => {
     if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
   });
   if (!stat?.isFile() || relative(path, await realpath(path)) !== "") {
     throw new Error(`${directory}: kem.client.entry must be a regular package file: ${entry}`);
   }
-  if (!stat.size || stat.size > 2 * 1024 * 1024) {
-    throw new Error(`${directory}: kem.client.entry must be non-empty and at most 2 MiB: ${entry}`);
+  const limit = esm ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+  if (!stat.size || stat.size > limit) {
+    throw new Error(`${directory}: kem.client.entry must be non-empty and at most ${limit} bytes: ${entry}`);
   }
+  if (esm) return;
   const bytes = await readFile(path);
   let html;
   try {
@@ -104,9 +135,7 @@ async function validateClient(directory, client) {
   }
 }
 
-async function loadRelease(id, version) {
-  const directory = join(plugins, id, version);
-  const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
+function validateManifest(directory, manifest, id, version) {
   const { name, kem } = manifest;
   if (
     typeof name !== "string" ||
@@ -134,8 +163,65 @@ async function loadRelease(id, version) {
     if (Object.hasOwn(manifest, field))
       throw new Error(`${directory}: static registry plugins must have no ${field}`);
   }
-  if (Object.hasOwn(kem, "client")) await validateClient(directory, kem.client);
+}
+
+async function loadRelease(id, version) {
+  const directory = join(plugins, id, version);
+  const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
+  validateManifest(directory, manifest, id, version);
+  if (Object.hasOwn(manifest.kem, "client")) await validateClient(directory, manifest.kem.client);
   return { directory, manifest };
+}
+
+function readTgz(bytes, file) {
+  const tar = gunzipSync(bytes);
+  const files = new Set();
+  let manifest;
+  for (let offset = 0; offset + 512 <= tar.length; ) {
+    const header = tar.subarray(offset, offset + 512);
+    const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
+    if (!name) break;
+    const sizeText = header.subarray(124, 136).toString("utf8").replace(/\0.*$/, "").trim();
+    const size = sizeText ? parseInt(sizeText, 8) : 0;
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error(`${file}: invalid tarball entry size`);
+    const type = String.fromCharCode(header[156]);
+    const body = tar.subarray(offset + 512, offset + 512 + size);
+    if (name === "package/package.json") manifest = JSON.parse(body.toString("utf8"));
+    if (type === "0" || type === "\0") files.add(name);
+    offset += 512 + Math.ceil(size / 512) * 512;
+  }
+  if (!manifest) throw new Error(`${file}: missing package/package.json`);
+  return { manifest, files };
+}
+
+async function loadTgzRelease(path) {
+  const bytes = await readFile(path);
+  const { manifest, files } = readTgz(bytes, path);
+  const { id, version } = { id: manifest.kem?.id, version: manifest.version };
+  validateManifest(path, manifest, id, version);
+  if (!files.has(`package/${manifest.kem.host.slice(2)}`)) {
+    throw new Error(`${path}: npm pack omitted kem.host ${manifest.kem.host}`);
+  }
+  if (manifest.kem.client) {
+    const { root, entry } = manifest.kem.client;
+    const expected = root
+      ? `package/${root.slice(2)}/${entry.slice(2)}`
+      : `package/${entry.slice(2)}`;
+    if (!files.has(expected)) {
+      throw new Error(`${path}: npm pack omitted kem.client.entry ${entry}`);
+    }
+  }
+  return {
+    manifest,
+    bytes,
+    archive: {
+      name: manifest.name,
+      version: manifest.version,
+      filename: basename(path),
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+      shasum: createHash("sha1").update(bytes).digest("hex"),
+    },
+  };
 }
 
 function pack({ directory, manifest }, tarballs) {
@@ -170,11 +256,14 @@ function pack({ directory, manifest }, tarballs) {
       `npm pack did not produce the expected package and Host entry for ${directory}`,
     );
   }
-  if (
-    manifest.kem.client &&
-    !archive.files.some((file) => file.path === manifest.kem.client.entry.slice(2))
-  ) {
-    throw new Error(`npm pack omitted kem.client.entry ${manifest.kem.client.entry} for ${directory}`);
+  if (manifest.kem.client) {
+    const { root, entry } = manifest.kem.client;
+    const expected = root
+      ? `${root.slice(2)}/${entry.slice(2)}`
+      : entry.slice(2);
+    if (!archive.files.some((file) => file.path === expected)) {
+      throw new Error(`npm pack omitted kem.client.entry ${entry} for ${directory}`);
+    }
   }
   return archive;
 }
@@ -190,8 +279,9 @@ async function build(output, base) {
   await mkdir(tarballs, { recursive: true });
   const items = [];
   const names = new Set();
+  const releasesById = new Map();
   const ids = await subdirectories(plugins);
-  if (ids.length === 0 || ids.length > 1000) throw new Error("Expected 1–1000 plugins");
+  if (ids.length > 1000) throw new Error("Expected at most 1000 plugin directories");
 
   for (const id of ids) {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(id)) throw new Error(`Invalid plugin ID directory: ${id}`);
@@ -207,19 +297,50 @@ async function build(output, base) {
       }
     }
     versions.sort((a, b) => compareVersions(b, a));
-    const [latest] = versions;
     const releases = await Promise.all(versions.map((version) => loadRelease(id, version)));
-    const { name, kem } = releases[0].manifest;
-    if (names.has(name) || releases.some(({ manifest }) => manifest.name !== name)) {
+    releasesById.set(id, releases.map((release) => ({
+      manifest: release.manifest,
+      archive: pack(release, tarballs),
+    })));
+  }
+
+  const tgzDir = join(root, "tarballs");
+  const tgzEntries = await readdir(tgzDir).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  const tgzFiles = tgzEntries
+    .filter((name) => /^[a-z0-9][a-z0-9._-]*\.tgz$/.test(name))
+    .sort();
+  for (const file of tgzFiles) {
+    const path = join(tgzDir, file);
+    if (!(await lstat(path)).isFile()) continue;
+    const release = await loadTgzRelease(path);
+    const id = release.manifest.kem.id;
+    const list = releasesById.get(id) ?? [];
+    if (list.some(({ manifest }) => manifest.version === release.manifest.version)) {
+      throw new Error(`${file}: duplicate release ${id}@${release.manifest.version}`);
+    }
+    await writeFile(join(tarballs, file), release.bytes);
+    list.push({ manifest: release.manifest, archive: release.archive });
+    releasesById.set(id, list);
+  }
+  if (releasesById.size === 0) throw new Error("Expected at least one plugin release");
+
+  for (const [id, list] of releasesById) {
+    const sorted = [...list].sort((a, b) =>
+      compareVersions(b.manifest.version, a.manifest.version),
+    );
+    const { name, kem } = sorted[0].manifest;
+    if (names.has(name) || sorted.some(({ manifest }) => manifest.name !== name)) {
       throw new Error(`${id}: npm package name must be unique and stable across releases`);
     }
     names.add(name);
 
-    const packument = { name, "dist-tags": { latest }, versions: {} };
-    for (const release of releases) {
-      const archive = pack(release, tarballs);
-      packument.versions[archive.version] = {
-        ...release.manifest,
+    const packument = { name, "dist-tags": { latest: sorted[0].manifest.version }, versions: {} };
+    for (const { manifest, archive } of sorted) {
+      packument.versions[manifest.version] = {
+        ...manifest,
         dist: {
           tarball: new URL(`-/tarballs/${archive.filename}`, registry).href,
           integrity: archive.integrity,
@@ -234,9 +355,16 @@ async function build(output, base) {
       name,
       title: kem.title,
       description: kem.description,
-      versions: versions.map((version) => ({ id, name, version, registry, apiVersion: 1 })),
+      versions: sorted.map(({ manifest }) => ({
+        id,
+        name,
+        version: manifest.version,
+        registry,
+        apiVersion: 1,
+      })),
     });
   }
+  items.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const index = json({ format: 1, title, items });
   if (Buffer.byteLength(index) > 4 * 1024 * 1024) throw new Error("Market index exceeds 4 MiB");

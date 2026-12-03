@@ -1,0 +1,8 @@
+{
+  "id": "local-player",
+  "apiVersion": 1,
+  "host": "./host.mjs",
+  "title": "本地播放器",
+  "description": "播放本地文件夹中的音乐，显示同步歌词并注册托盘控制。",
+  "client": { "entry": "./player.html", "label": "本地播放器" }
+}

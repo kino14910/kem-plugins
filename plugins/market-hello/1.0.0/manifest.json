@@ -1,0 +1,7 @@
+{
+  "id": "market-hello",
+  "apiVersion": 1,
+  "host": "./host.mjs",
+  "title": "Market Hello",
+  "description": "在 Host 日志中记录插件的启用和停用。"
+}

@@ -31,15 +31,15 @@ Host 按索引中的精确版本创建 v3 lockfile，校验其中的 HTTPS tarba
 
 ## 增加插件或版本
 
-在 `plugins/<id>/<X.Y.Z>/` 放入 `package.json` 和可直接加载的 `.mjs` 文件。目录名须匹配 `kem.id` 和 `version`。沿用示例的 `kem` 字段，包括相对于包根目录的 `host` 和 API 版本 `1`。此静态 registry 支持无依赖、无 scope 的插件包和稳定版 `X.Y.Z`。入口文件的默认导出是 Cordis 插件，可以通过 Host 提供的 `ctx` 注册服务或生命周期效果。
+在 `plugins/<id>/<X.Y.Z>/` 放入 `package.json`、`manifest.json`、可选的 `config.json` 和可直接加载的 `.mjs` 文件。`package.json` 的 `kem` 只保留 `{ "manifest": "./manifest.json" }`，需要设置项时再加 `"configuration": "./config.json"`；目录名须匹配 `manifest.json` 的 `id` 和 `package.json` 的 `version`。`manifest.json` 声明 `apiVersion: 1`、相对包根目录的 `host`、标题与描述。此静态 registry 支持无依赖、无 scope 的插件包和稳定版 `X.Y.Z`。入口文件的默认导出是 Cordis 插件，可以通过 Host 提供的 `ctx` 注册服务或生命周期效果。
 
 保留已发布版本目录及源文件，修改代码时新增版本目录。构建按版本号降序列出保留的版本，并将最高版本设为 npm `latest`。同一插件须沿用 ID、npm 包名和 registry URL。
 
-带窗口的插件可在 `kem.client` 中声明 `entry` 和 `label`。`entry` 指向包内的 UTF-8 `.html` 或 `.htm` 文件，体积上限为 2 MiB。把它加入 npm `files`。页面的 JS 和 CSS 都内联，并通过父 iframe 握手传入的 `MessagePort` 提供托盘菜单和桌面歌词。播放器以 `blob:` URL 播放用户选择的文件，宿主 CSP 需允许 `media-src blob:`。
+带窗口的插件可在 `manifest.json` 的 `client` 中声明 `entry` 和 `label`。`entry` 指向包内的 UTF-8 `.html` 或 `.htm` 文件，体积上限为 2 MiB。把它加入 npm `files`。页面的 JS 和 CSS 都内联，并通过父 iframe 握手传入的 `MessagePort` 提供托盘菜单和桌面歌词。播放器以 `blob:` URL 播放用户选择的文件，宿主 CSP 需允许 `media-src blob:`。
 
 ## 发布预构建 tgz
 
-带原生 ESM 客户端分块的插件可以直接提交 `pnpm pack` 的产物，不必在仓库里保留源码副本。把归档命名为 `<npm 包名>-<版本>.tgz` 放进 `tarballs/`，构建会读取包内 `package.json` 与 `kem` 清单、校验 Host 入口和客户端入口、计算 `integrity`/`shasum`，再生成 `registry/` 与 `index.json`。Host 安装时下载同一份 tgz 并解包，与本地导入使用相同格式。
+带原生 ESM 客户端分块的插件可以直接提交 `pnpm pack` 的产物，不必在仓库里保留源码副本。把归档命名为 `<npm 包名>-<版本>.tgz` 放进 `tarballs/`，构建会读取包内 `package.json` 的 `kem` 引用及对应的 `manifest.json`/`config.json`，校验 Host 入口和客户端入口、计算 `integrity`/`shasum`，再生成 `registry/` 与 `index.json`。Host 安装时下载同一份 tgz 并解包，与本地导入使用相同格式。
 
 ```sh
 npm pack --pack-destination tarballs

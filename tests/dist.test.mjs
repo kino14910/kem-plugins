@@ -22,10 +22,15 @@ test("catalog releases use exact, integrity-checked tarballs under their registr
       const release = packument.versions[target.version];
       assert.equal(release.name, target.name);
       assert.equal(release.version, target.version);
-      assert.equal(release.kem.id, target.id);
-      assert.equal(release.kem.apiVersion, target.apiVersion);
-
       const archivePath = `-/tarballs/${target.name}-${target.version}.tgz`;
+      const archiveFile = fileURLToPath(new URL(`registry/${archivePath}`, dist));
+      const packageJson = JSON.parse(readMember(archiveFile, "package.json"));
+      const document = JSON.parse(
+        readMember(archiveFile, packageJson.kem.manifest.slice(2)),
+      );
+      assert.equal(document.id, target.id);
+      assert.equal(document.apiVersion, target.apiVersion);
+
       const registry = new URL(target.registry);
       assert.equal(registry.protocol, "https:");
       assert.ok(registry.pathname.endsWith("/registry/"));
@@ -52,18 +57,19 @@ test("the local player npm archive contains the ESM client and API v1 host", asy
   assert.match(members, /package\/host\.mjs/);
   assert.match(members, /package\/dist\/client\.js/);
   assert.match(members, /package\/dist\/chunks\//);
-  const manifest = JSON.parse(readMember(archive, "package.json"));
-  assert.equal(manifest.author, "kino");
-  assert.equal(manifest.version, latest);
-  assert.deepEqual(manifest.kem, packument.versions[latest].kem);
-  assert.deepEqual(manifest.kem.client, {
+  const fields = JSON.parse(readMember(archive, "package.json"));
+  assert.equal(fields.author, "kino");
+  assert.equal(fields.version, latest);
+  assert.deepEqual(fields.kem, packument.versions[latest].kem);
+  const document = JSON.parse(readMember(archive, fields.kem.manifest.slice(2)));
+  assert.deepEqual(document.client, {
     root: "./dist",
     entry: "./client.js",
     label: "本地播放器",
   });
-  const host = readMember(archive, manifest.kem.host.slice(2));
+  const host = readMember(archive, document.host.slice(2));
   assert.match(host, /export\s*\{?\s*default/);
-  const client = readMember(archive, `dist/${manifest.kem.client.entry.slice(2)}`);
+  const client = readMember(archive, `dist/${document.client.entry.slice(2)}`);
   assert.match(client, /export\s*\{[^}]*\bdefault\b[^}]*\}/);
 });
 
@@ -78,9 +84,10 @@ test("the local lyrics npm archive contains the ESM client and host", async () =
   const members = execFileSync("tar", ["--force-local", "-tf", archive], { encoding: "utf8" });
   assert.match(members, /package\/host\.mjs/);
   assert.match(members, /package\/dist\/client\.js/);
-  const manifest = JSON.parse(readMember(archive, "package.json"));
-  assert.deepEqual(manifest.kem, packument.versions[latest].kem);
-  assert.deepEqual(manifest.kem.client, {
+  const fields = JSON.parse(readMember(archive, "package.json"));
+  assert.deepEqual(fields.kem, packument.versions[latest].kem);
+  const document = JSON.parse(readMember(archive, fields.kem.manifest.slice(2)));
+  assert.deepEqual(document.client, {
     root: "./dist",
     entry: "./client.js",
     label: "歌词",

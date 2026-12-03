@@ -52,15 +52,16 @@ test("the market build checks the client path, label and npm pack output", async
       await writeFile(join(release, "package.json"), JSON.stringify({
         name: "kem-test-client",
         version: "1.0.0",
-        files: ["host.mjs"],
-        kem: {
-          id: "test-client",
-          apiVersion: 1,
-          host: "./host.mjs",
-          title: "Fixture",
-          description: "Market build client validation fixture.",
-          client: descriptor,
-        },
+        files: ["host.mjs", "manifest.json"],
+        kem: { manifest: "./manifest.json" },
+      }));
+      await writeFile(join(release, "manifest.json"), JSON.stringify({
+        id: "test-client",
+        apiVersion: 1,
+        host: "./host.mjs",
+        title: "Fixture",
+        description: "Market build client validation fixture.",
+        client: descriptor,
       }));
       const result = spawnSync(process.execPath, ["scripts/build.mjs"], {
         cwd: fixture,
@@ -95,15 +96,16 @@ test("the market build accepts native ESM client artifacts", async (t) => {
     name: "kem-test-esm",
     version: "1.0.0",
     author: "tester",
-    files: ["host.mjs", "dist"],
-    kem: {
-      id: "test-esm",
-      apiVersion: 1,
-      host: "./host.mjs",
-      title: "ESM Fixture",
-      description: "Native ESM client artifact fixture.",
-      client: { root: "./dist", entry: "./client.js", label: "ESM 客户端" },
-    },
+    files: ["host.mjs", "manifest.json", "dist"],
+    kem: { manifest: "./manifest.json" },
+  }));
+  await writeFile(join(release, "manifest.json"), JSON.stringify({
+    id: "test-esm",
+    apiVersion: 1,
+    host: "./host.mjs",
+    title: "ESM Fixture",
+    description: "Native ESM client artifact fixture.",
+    client: { root: "./dist", entry: "./client.js", label: "ESM 客户端" },
   }));
   const result = spawnSync(process.execPath, ["scripts/build.mjs"], {
     cwd: fixture,

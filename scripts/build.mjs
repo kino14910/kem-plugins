@@ -135,23 +135,34 @@ async function validateClient(directory, client) {
   }
 }
 
-function validateManifest(directory, manifest, id, version) {
-  const { name, kem } = manifest;
+function validReference(value) {
+  return (
+    typeof value === "string" &&
+    value.startsWith("./") &&
+    value.length <= 512 &&
+    value.slice(2).split("/").every((part) =>
+      part &&
+      !/[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:[. ]|$)|[\\:<>"|?*\p{Cc}]/iu.test(part)
+    )
+  );
+}
+
+function validatePackage(directory, fields, version) {
+  const { name, kem } = fields;
   if (
     typeof name !== "string" ||
     !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) ||
     name.length > 214 ||
     /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/.test(name) ||
-    manifest.version !== version ||
-    manifest.private === true ||
-    kem?.id !== id ||
-    kem.apiVersion !== 1 ||
-    typeof kem.host !== "string" ||
-    !/^\.\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.mjs$/.test(kem.host) ||
-    !validText(kem.title, 120) ||
-    !validText(kem.description, 1000)
+    fields.version !== version ||
+    fields.private === true ||
+    !kem ||
+    typeof kem !== "object" ||
+    Array.isArray(kem) ||
+    !validReference(kem.manifest) ||
+    (kem.configuration !== undefined && !validReference(kem.configuration))
   ) {
-    throw new Error(`Invalid API v1 release manifest at ${directory}`);
+    throw new Error(`Invalid plugin package references at ${directory}`);
   }
   for (const field of [
     "dependencies",
@@ -160,23 +171,65 @@ function validateManifest(directory, manifest, id, version) {
     "bundleDependencies",
     "bundledDependencies",
   ]) {
-    if (Object.hasOwn(manifest, field))
+    if (Object.hasOwn(fields, field))
       throw new Error(`${directory}: static registry plugins must have no ${field}`);
+  }
+}
+
+function validateManifest(directory, manifest, id) {
+  if (
+    !manifest ||
+    typeof manifest !== "object" ||
+    Array.isArray(manifest) ||
+    manifest.id !== id ||
+    manifest.apiVersion !== 1 ||
+    typeof manifest.host !== "string" ||
+    !/^\.\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.mjs$/.test(manifest.host) ||
+    !validText(manifest.title, 120) ||
+    !validText(manifest.description, 1000)
+  ) {
+    throw new Error(`Invalid API v1 release manifest at ${directory}`);
+  }
+}
+
+function validateConfiguration(directory, configuration, id) {
+  if (!configuration || typeof configuration !== "object" || Array.isArray(configuration))
+    throw new Error(`Invalid plugin configuration at ${directory}`);
+  for (const [key, definition] of Object.entries(configuration)) {
+    if (
+      !key.startsWith(`${id}.`) ||
+      !definition ||
+      typeof definition !== "object" ||
+      Array.isArray(definition)
+    ) {
+      throw new Error(`${directory}: invalid configuration entry ${key}`);
+    }
   }
 }
 
 async function loadRelease(id, version) {
   const directory = join(plugins, id, version);
-  const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
-  validateManifest(directory, manifest, id, version);
-  if (Object.hasOwn(manifest.kem, "client")) await validateClient(directory, manifest.kem.client);
-  return { directory, manifest };
+  const fields = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
+  validatePackage(directory, fields, version);
+  const readDocument = async (reference) => {
+    const path = join(directory, ...reference.slice(2).split("/"));
+    return JSON.parse(await readFile(path, "utf8"));
+  };
+  const manifest = await readDocument(fields.kem.manifest);
+  validateManifest(directory, manifest, id);
+  if (manifest.client !== undefined) await validateClient(directory, manifest.client);
+  const configuration = fields.kem.configuration
+    ? await readDocument(fields.kem.configuration)
+    : undefined;
+  if (configuration) validateConfiguration(directory, configuration, id);
+  return { directory, fields, manifest, references: fields.kem, configuration };
 }
 
 function readTgz(bytes, file) {
   const tar = gunzipSync(bytes);
   const files = new Set();
-  let manifest;
+  const documents = new Map();
+  let fields;
   for (let offset = 0; offset + 512 <= tar.length; ) {
     const header = tar.subarray(offset, offset + 512);
     const name = header.subarray(0, 100).toString("utf8").replace(/\0.*$/, "");
@@ -186,24 +239,40 @@ function readTgz(bytes, file) {
     if (!Number.isSafeInteger(size) || size < 0) throw new Error(`${file}: invalid tarball entry size`);
     const type = String.fromCharCode(header[156]);
     const body = tar.subarray(offset + 512, offset + 512 + size);
-    if (name === "package/package.json") manifest = JSON.parse(body.toString("utf8"));
+    if (name === "package/package.json") fields = JSON.parse(body.toString("utf8"));
+    if ((type === "0" || type === "\0") && name.endsWith(".json"))
+      documents.set(name, body.toString("utf8"));
     if (type === "0" || type === "\0") files.add(name);
     offset += 512 + Math.ceil(size / 512) * 512;
   }
-  if (!manifest) throw new Error(`${file}: missing package/package.json`);
-  return { manifest, files };
+  if (!fields) throw new Error(`${file}: missing package/package.json`);
+  return { fields, documents, files };
+}
+
+function tgzDocument(documents, reference, file) {
+  const source = documents.get(`package/${reference.slice(2)}`);
+  if (!source) throw new Error(`${file}: missing ${reference}`);
+  return JSON.parse(source);
 }
 
 async function loadTgzRelease(path) {
   const bytes = await readFile(path);
-  const { manifest, files } = readTgz(bytes, path);
-  const { id, version } = { id: manifest.kem?.id, version: manifest.version };
-  validateManifest(path, manifest, id, version);
-  if (!files.has(`package/${manifest.kem.host.slice(2)}`)) {
-    throw new Error(`${path}: npm pack omitted kem.host ${manifest.kem.host}`);
+  const { fields, documents, files } = readTgz(bytes, path);
+  validatePackage(path, fields, fields.version);
+  const { manifest, configuration } = {
+    manifest: tgzDocument(documents, fields.kem.manifest, path),
+    configuration: fields.kem.configuration
+      ? tgzDocument(documents, fields.kem.configuration, path)
+      : undefined,
+  };
+  const id = manifest.id;
+  validateManifest(path, manifest, id);
+  if (configuration) validateConfiguration(path, configuration, id);
+  if (!files.has(`package/${manifest.host.slice(2)}`)) {
+    throw new Error(`${path}: npm pack omitted host ${manifest.host}`);
   }
-  if (manifest.kem.client) {
-    const { root, entry } = manifest.kem.client;
+  if (manifest.client) {
+    const { root, entry } = manifest.client;
     const expected = root
       ? `package/${root.slice(2)}/${entry.slice(2)}`
       : `package/${entry.slice(2)}`;
@@ -212,11 +281,12 @@ async function loadTgzRelease(path) {
     }
   }
   return {
+    fields,
     manifest,
     bytes,
     archive: {
-      name: manifest.name,
-      version: manifest.version,
+      name: fields.name,
+      version: fields.version,
       filename: basename(path),
       integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
       shasum: createHash("sha1").update(bytes).digest("hex"),
@@ -224,7 +294,7 @@ async function loadTgzRelease(path) {
   };
 }
 
-function pack({ directory, manifest }, tarballs) {
+function pack({ directory, fields, manifest, references }, tarballs) {
   const [archive] = JSON.parse(
     execFileSync(
       process.execPath,
@@ -245,19 +315,22 @@ function pack({ directory, manifest }, tarballs) {
     ),
   );
   if (
-    archive.name !== manifest.name ||
-    archive.version !== manifest.version ||
-    archive.filename !== `${manifest.name}-${manifest.version}.tgz` ||
+    archive.name !== fields.name ||
+    archive.version !== fields.version ||
+    archive.filename !== `${fields.name}-${fields.version}.tgz` ||
     !archive.integrity?.startsWith("sha512-") ||
     !archive.shasum ||
-    !archive.files.some((file) => file.path === manifest.kem.host.slice(2))
+    !archive.files.some((file) => file.path === references.manifest.slice(2)) ||
+    (references.configuration &&
+      !archive.files.some((file) => file.path === references.configuration.slice(2))) ||
+    !archive.files.some((file) => file.path === manifest.host.slice(2))
   ) {
     throw new Error(
       `npm pack did not produce the expected package and Host entry for ${directory}`,
     );
   }
-  if (manifest.kem.client) {
-    const { root, entry } = manifest.kem.client;
+  if (manifest.client) {
+    const { root, entry } = manifest.client;
     const expected = root
       ? `${root.slice(2)}/${entry.slice(2)}`
       : entry.slice(2);
@@ -299,7 +372,9 @@ async function build(output, base) {
     versions.sort((a, b) => compareVersions(b, a));
     const releases = await Promise.all(versions.map((version) => loadRelease(id, version)));
     releasesById.set(id, releases.map((release) => ({
+      fields: release.fields,
       manifest: release.manifest,
+      references: release.references,
       archive: pack(release, tarballs),
     })));
   }
@@ -316,31 +391,36 @@ async function build(output, base) {
     const path = join(tgzDir, file);
     if (!(await lstat(path)).isFile()) continue;
     const release = await loadTgzRelease(path);
-    const id = release.manifest.kem.id;
+    const id = release.manifest.id;
     const list = releasesById.get(id) ?? [];
-    if (list.some(({ manifest }) => manifest.version === release.manifest.version)) {
-      throw new Error(`${file}: duplicate release ${id}@${release.manifest.version}`);
+    if (list.some(({ fields }) => fields.version === release.fields.version)) {
+      throw new Error(`${file}: duplicate release ${id}@${release.fields.version}`);
     }
     await writeFile(join(tarballs, file), release.bytes);
-    list.push({ manifest: release.manifest, archive: release.archive });
+    list.push({
+      fields: release.fields,
+      manifest: release.manifest,
+      references: release.fields.kem,
+      archive: release.archive,
+    });
     releasesById.set(id, list);
   }
   if (releasesById.size === 0) throw new Error("Expected at least one plugin release");
 
   for (const [id, list] of releasesById) {
     const sorted = [...list].sort((a, b) =>
-      compareVersions(b.manifest.version, a.manifest.version),
+      compareVersions(b.fields.version, a.fields.version),
     );
-    const { name, kem } = sorted[0].manifest;
-    if (names.has(name) || sorted.some(({ manifest }) => manifest.name !== name)) {
+    const name = sorted[0].fields.name;
+    if (names.has(name) || sorted.some(({ fields }) => fields.name !== name)) {
       throw new Error(`${id}: npm package name must be unique and stable across releases`);
     }
     names.add(name);
 
-    const packument = { name, "dist-tags": { latest: sorted[0].manifest.version }, versions: {} };
-    for (const { manifest, archive } of sorted) {
-      packument.versions[manifest.version] = {
-        ...manifest,
+    const packument = { name, "dist-tags": { latest: sorted[0].fields.version }, versions: {} };
+    for (const { fields, archive } of sorted) {
+      packument.versions[fields.version] = {
+        ...fields,
         dist: {
           tarball: new URL(`-/tarballs/${archive.filename}`, registry).href,
           integrity: archive.integrity,
@@ -353,12 +433,12 @@ async function build(output, base) {
     items.push({
       id,
       name,
-      title: kem.title,
-      description: kem.description,
-      versions: sorted.map(({ manifest }) => ({
+      title: sorted[0].manifest.title,
+      description: sorted[0].manifest.description,
+      versions: sorted.map(({ fields }) => ({
         id,
         name,
-        version: manifest.version,
+        version: fields.version,
         registry,
         apiVersion: 1,
       })),

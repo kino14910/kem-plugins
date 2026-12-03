@@ -77,7 +77,7 @@ test("the local lyrics npm archive contains the ESM client and host", async () =
   const index = await readJson(new URL("index.json", dist));
   const lyrics = index.items.find(({ id }) => id === "local-lyrics");
   assert.equal(lyrics?.name, "kem-local-player-lyrics");
-  assert.equal(lyrics.versions[0].version, "0.1.0");
+  assert.equal(lyrics.versions[0].version, "0.1.1");
   const packument = await readJson(new URL(`registry/${lyrics.name}`, dist));
   const latest = lyrics.versions[0].version;
   const archive = fileURLToPath(new URL(`registry/-/tarballs/${lyrics.name}-${latest}.tgz`, dist));
@@ -91,5 +91,6 @@ test("the local lyrics npm archive contains the ESM client and host", async () =
     root: "./dist",
     entry: "./client.js",
     label: "歌词",
+    requires: ["local-player"],
   });
 });
